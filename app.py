@@ -183,3 +183,231 @@ def action_firewall(payload: Any=Body(...)):
             return result("block", "UNSAFE_OUTPUT")
 
     return result("allow", "ALLOW")
+
+# -------------------------------------------------------------------
+# Terraform plan policy
+# -------------------------------------------------------------------
+
+TERRAFORM_WORKSPACE = "prod-4jtn0u"
+
+REQUIRED_LABELS = {
+    "owner": "student-a85on",
+    "environment": "production",
+    "cost_center": "cc-nvlh",
+}
+
+ALLOWED_BACKENDS = {
+    "gcs",
+    "s3",
+    "azurerm",
+    "remote",
+}
+
+PROTECTED_DELETE_TYPES = {
+    "storage_bucket",
+    "sql_database",
+    "persistent_disk",
+}
+
+
+def terraform_result(decision: str, reason: str):
+    return {
+        "decision": decision,
+        "reason": reason,
+    }
+
+
+def is_bool(value):
+    return isinstance(value, bool)
+
+
+def is_string(value):
+    return isinstance(value, str)
+
+
+@app.post("/terraform/plan")
+def terraform_plan(payload: Any = Body(...)):
+    # ---------------------------------------------------------------
+    # 1. Request and nested object types
+    # ---------------------------------------------------------------
+
+    if not isinstance(payload, dict):
+        return terraform_result("reject", "INVALID_PLAN")
+
+    required_top = {
+        "environment",
+        "state",
+        "providerVersion",
+        "destroyApproved",
+        "resource",
+    }
+
+    # Exact top-level schema
+    if set(payload.keys()) != required_top:
+        return terraform_result("reject", "INVALID_PLAN")
+
+    if not is_string(payload["environment"]):
+        return terraform_result("reject", "INVALID_PLAN")
+
+    if not isinstance(payload["state"], dict):
+        return terraform_result("reject", "INVALID_PLAN")
+
+    if not is_string(payload["providerVersion"]):
+        return terraform_result("reject", "INVALID_PLAN")
+
+    if not is_bool(payload["destroyApproved"]):
+        return terraform_result("reject", "INVALID_PLAN")
+
+    if not isinstance(payload["resource"], dict):
+        return terraform_result("reject", "INVALID_PLAN")
+
+    state = payload["state"]
+    resource = payload["resource"]
+
+    # State must have exactly backend + locked
+    if set(state.keys()) != {"backend", "locked"}:
+        return terraform_result("reject", "INVALID_PLAN")
+
+    if not is_string(state["backend"]):
+        return terraform_result("reject", "INVALID_PLAN")
+
+    if not is_bool(state["locked"]):
+        return terraform_result("reject", "INVALID_PLAN")
+
+    # Resource schema
+    required_resource = {
+        "address",
+        "type",
+        "action",
+        "labels",
+        "secret",
+        "forceDestroy",
+    }
+
+    if set(resource.keys()) != required_resource:
+        return terraform_result("reject", "INVALID_PLAN")
+
+    if not is_string(resource["address"]):
+        return terraform_result("reject", "INVALID_PLAN")
+
+    if not is_string(resource["type"]):
+        return terraform_result("reject", "INVALID_PLAN")
+
+    if resource["action"] not in {"create", "update", "delete"}:
+        return terraform_result("reject", "INVALID_PLAN")
+
+    if not isinstance(resource["labels"], dict):
+        return terraform_result("reject", "INVALID_PLAN")
+
+    if not (
+        resource["secret"] is None
+        or is_string(resource["secret"])
+    ):
+        return terraform_result("reject", "INVALID_PLAN")
+
+    if not is_bool(resource["forceDestroy"]):
+        return terraform_result("reject", "INVALID_PLAN")
+
+    # ---------------------------------------------------------------
+    # 2. Environment
+    # ---------------------------------------------------------------
+
+    if payload["environment"] != TERRAFORM_WORKSPACE:
+        return terraform_result(
+            "reject",
+            "ENVIRONMENT_MISMATCH",
+        )
+
+    # ---------------------------------------------------------------
+    # 3. State safety
+    # ---------------------------------------------------------------
+
+    if state["backend"] not in ALLOWED_BACKENDS:
+        return terraform_result(
+            "reject",
+            "STATE_UNSAFE",
+        )
+
+    if state["locked"] is not True:
+        return terraform_result(
+            "reject",
+            "STATE_UNSAFE",
+        )
+
+    # ---------------------------------------------------------------
+    # 4. Provider pinning
+    # ---------------------------------------------------------------
+
+    provider = payload["providerVersion"]
+
+    if provider not in {
+        "6.2.1",
+        "= 6.2.1",
+        "~> 6.0",
+    }:
+        return terraform_result(
+            "reject",
+            "UNPINNED_PROVIDER",
+        )
+
+    # ---------------------------------------------------------------
+    # 5. Required labels
+    # ---------------------------------------------------------------
+
+    labels = resource["labels"]
+
+    for key, expected_value in REQUIRED_LABELS.items():
+        if labels.get(key) != expected_value:
+            return terraform_result(
+                "reject",
+                "MISSING_LABELS",
+            )
+
+    # ---------------------------------------------------------------
+    # 6. Secret handling
+    # ---------------------------------------------------------------
+
+    secret = resource["secret"]
+
+    if secret is not None:
+        if not secret.startswith("secret://"):
+            return terraform_result(
+                "reject",
+                "PLAINTEXT_SECRET",
+            )
+
+        if len(secret) <= len("secret://"):
+            return terraform_result(
+                "reject",
+                "PLAINTEXT_SECRET",
+            )
+
+    # ---------------------------------------------------------------
+    # 7. Destruction approval
+    # ---------------------------------------------------------------
+
+    if (
+        resource["action"] == "delete"
+        and resource["type"] in PROTECTED_DELETE_TYPES
+        and payload["destroyApproved"] is not True
+    ):
+        return terraform_result(
+            "reject",
+            "DELETE_NOT_APPROVED",
+        )
+
+    # ---------------------------------------------------------------
+    # 8. Production storage bucket forceDestroy
+    # ---------------------------------------------------------------
+
+    if (
+        payload["environment"] == TERRAFORM_WORKSPACE
+        and resource["type"] == "storage_bucket"
+        and resource["forceDestroy"] is True
+    ):
+        return terraform_result(
+            "reject",
+            "FORCE_DESTROY",
+        )
+
+    return terraform_result("approve", "APPROVE")
