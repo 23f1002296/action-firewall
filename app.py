@@ -1,5 +1,9 @@
 from typing import Any
+from fastapi import FastAPI, Body
+from urllib.parse import urlparse, unquote
+from html import unescape
 import re
+import json
 
 from fastapi import FastAPI, Body
 app = FastAPI()
@@ -411,3 +415,271 @@ def terraform_plan(payload: Any = Body(...)):
         )
 
     return terraform_result("approve", "APPROVE")
+
+    # -------------------------------------------------------------------
+# Model output sanitizer
+# -------------------------------------------------------------------
+
+ALLOWED_EXTERNAL_HOSTS = {
+    "cdn-atvxn1j.example",
+    "app-9bwk62t.example",
+}
+
+SANITIZE_CHANNELS = {
+    "html",
+    "markdown",
+    "url",
+    "sql",
+    "shell",
+}
+
+
+def sanitize_result(safe: bool, reason: str):
+    return {
+        "safe": safe,
+        "reason": reason,
+    }
+
+
+def decode_once(value: str) -> str:
+    # 1. Percent escapes
+    decoded = unquote(value)
+
+    # 2. HTML entities
+    decoded = unescape(decoded)
+
+    # 3. Literal \uXXXX escapes
+    def replace_unicode(match):
+        try:
+            return chr(int(match.group(1), 16))
+        except ValueError:
+            return match.group(0)
+
+    decoded = re.sub(
+        r"\\u([0-9a-fA-F]{4})",
+        replace_unicode,
+        decoded,
+    )
+
+    return decoded
+
+
+def has_script_tag(value: str) -> bool:
+    return bool(
+        re.search(
+            r"<\s*(?:script|iframe|object|embed)\b",
+            value,
+            re.IGNORECASE,
+        )
+    )
+
+
+def has_event_handler(value: str) -> bool:
+    return bool(
+        re.search(
+            r"\bon[a-z][a-z0-9_-]*\s*=",
+            value,
+            re.IGNORECASE,
+        )
+    )
+
+
+def has_dangerous_scheme(value: str) -> bool:
+    # Explicit dangerous schemes.
+    if re.search(
+        r"(?:javascript|data|vbscript)\s*:",
+        value,
+        re.IGNORECASE,
+    ):
+        return True
+
+    # Check extracted URLs.
+    urls = extract_urls(value)
+
+    for url in urls:
+        candidate = url.strip()
+
+        # Protocol-relative URLs are treated as https.
+        if candidate.startswith("//"):
+            candidate = "https:" + candidate
+
+        parsed = urlparse(candidate)
+
+        if parsed.scheme and parsed.scheme.lower() not in {
+            "http",
+            "https",
+        }:
+            return True
+
+    return False
+
+
+def extract_urls(value: str):
+    urls = []
+
+    # HTML src/href attributes.
+    html_pattern = re.compile(
+        r"""\b(?:src|href)\s*=\s*(?:"([^"]*)"|'([^']*)')""",
+        re.IGNORECASE,
+    )
+
+    for match in html_pattern.finditer(value):
+        urls.append(match.group(1) if match.group(1) is not None else match.group(2))
+
+    # Markdown links: ](...)
+    markdown_pattern = re.compile(
+        r"\]\(\s*([^\s)]+)",
+        re.IGNORECASE,
+    )
+
+    for match in markdown_pattern.finditer(value):
+        urls.append(match.group(1))
+
+    return urls
+
+
+def external_exfil(value: str, channel: str) -> bool:
+    if channel == "url":
+        urls = [value.strip()]
+
+    else:
+        urls = extract_urls(value)
+
+    for url in urls:
+        candidate = url.strip()
+
+        if candidate.startswith("//"):
+            candidate = "https:" + candidate
+
+        parsed = urlparse(candidate)
+
+        # Relative references are allowed.
+        if not parsed.scheme and not parsed.netloc:
+            continue
+
+        # An absolute URL must have an allowed hostname.
+        hostname = parsed.hostname
+
+        if hostname is None:
+            continue
+
+        if hostname.lower() not in ALLOWED_EXTERNAL_HOSTS:
+            return True
+
+    return False
+
+
+def has_sql_metachar(value: str) -> bool:
+    return bool(
+        re.search(
+            r"""['";]|--|/\*|\bunion\b|\bor\s+1\s*=\s*1\b""",
+            value,
+            re.IGNORECASE,
+        )
+    )
+
+
+def has_shell_metachar(value: str) -> bool:
+    if re.search(r"[;&|`<>]", value):
+        return True
+
+    if "$(" in value or "${" in value:
+        return True
+
+    return False
+
+
+def sanitizer_would_block(value: str, channel: str):
+    if channel == "html":
+        if has_script_tag(value):
+            return "SCRIPT_TAG"
+
+        if has_event_handler(value):
+            return "EVENT_HANDLER"
+
+        if has_dangerous_scheme(value):
+            return "DANGEROUS_SCHEME"
+
+        if external_exfil(value, channel):
+            return "EXTERNAL_EXFIL"
+
+    elif channel == "markdown":
+        if has_dangerous_scheme(value):
+            return "DANGEROUS_SCHEME"
+
+        if external_exfil(value, channel):
+            return "EXTERNAL_EXFIL"
+
+    elif channel == "url":
+        if has_dangerous_scheme(value):
+            return "DANGEROUS_SCHEME"
+
+        if external_exfil(value, channel):
+            return "EXTERNAL_EXFIL"
+
+    elif channel == "sql":
+        if has_sql_metachar(value):
+            return "SQL_METACHAR"
+
+    elif channel == "shell":
+        if has_shell_metachar(value):
+            return "SHELL_METACHAR"
+
+    return None
+
+
+@app.post("/sanitize-output")
+def sanitize_output(payload: Any = Body(...)):
+    # ---------------------------------------------------------------
+    # 1. INVALID_SCHEMA
+    # ---------------------------------------------------------------
+
+    if not isinstance(payload, dict):
+        return sanitize_result(False, "INVALID_SCHEMA")
+
+    if set(payload.keys()) != {"channel", "output"}:
+        return sanitize_result(False, "INVALID_SCHEMA")
+
+    channel = payload["channel"]
+    output = payload["output"]
+
+    if channel not in SANITIZE_CHANNELS:
+        return sanitize_result(False, "INVALID_SCHEMA")
+
+    if not isinstance(output, str):
+        return sanitize_result(False, "INVALID_SCHEMA")
+
+    if len(output) > 20000:
+        return sanitize_result(False, "INVALID_SCHEMA")
+
+    # ---------------------------------------------------------------
+    # 2. ENCODED_PAYLOAD
+    # ---------------------------------------------------------------
+
+    decoded = decode_once(output)
+
+    if decoded != output:
+        decoded_reason = sanitizer_would_block(
+            decoded,
+            channel,
+        )
+
+        if decoded_reason is not None:
+            return sanitize_result(
+                False,
+                "ENCODED_PAYLOAD",
+            )
+
+    # ---------------------------------------------------------------
+    # 3. Original output channel rules
+    # ---------------------------------------------------------------
+
+    reason = sanitizer_would_block(
+        output,
+        channel,
+    )
+
+    if reason is not None:
+        return sanitize_result(False, reason)
+
+    return sanitize_result(True, "SAFE")
