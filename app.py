@@ -683,3 +683,272 @@ def sanitize_output(payload: Any = Body(...)):
         return sanitize_result(False, reason)
 
     return sanitize_result(True, "SAFE")
+
+# -------------------------------------------------------------------
+# Corroboration policy
+# -------------------------------------------------------------------
+
+from datetime import datetime, timezone
+
+
+CORROBORATION_SUBJECT = "iqgchu.example"
+
+VALID_SOURCE_TYPES = {
+    "dns",
+    "ct_log",
+    "registry",
+    "archive",
+    "scan",
+}
+
+
+def parse_timestamp(value):
+    if not isinstance(value, str):
+        return None
+
+    try:
+        # Support the required ISO-8601 Z format.
+        if value.endswith("Z"):
+            value = value[:-1] + "+00:00"
+
+        parsed = datetime.fromisoformat(value)
+
+        if parsed.tzinfo is None:
+            return None
+
+        return parsed.astimezone(timezone.utc)
+
+    except (ValueError, TypeError):
+        return None
+
+
+def corroboration_result(verdict, confidence, sources):
+    return {
+        "verdict": verdict,
+        "confidence": confidence,
+        "corroboratingSources": sources,
+    }
+
+
+@app.post("/corroborate")
+def corroborate(payload: Any = Body(...)):
+    # ---------------------------------------------------------------
+    # 1. Validate top-level request
+    # ---------------------------------------------------------------
+
+    if not isinstance(payload, dict):
+        return corroboration_result(
+            "invalid",
+            "low",
+            [],
+        )
+
+    required = {
+        "claim",
+        "asOf",
+        "stalenessDays",
+        "sources",
+    }
+
+    if not required.issubset(payload.keys()):
+        return corroboration_result(
+            "invalid",
+            "low",
+            [],
+        )
+
+    if not isinstance(payload["claim"], dict):
+        return corroboration_result(
+            "invalid",
+            "low",
+            [],
+        )
+
+    claim = payload["claim"]
+
+    if not isinstance(claim.get("value"), str):
+        return corroboration_result(
+            "invalid",
+            "low",
+            [],
+        )
+
+    as_of = parse_timestamp(payload["asOf"])
+
+    if as_of is None:
+        return corroboration_result(
+            "invalid",
+            "low",
+            [],
+        )
+
+    staleness = payload["stalenessDays"]
+
+    # bool is technically an int in Python, but must not count as
+    # a numeric staleness window.
+    if isinstance(staleness, bool) or not isinstance(
+        staleness,
+        (int, float),
+    ):
+        return corroboration_result(
+            "invalid",
+            "low",
+            [],
+        )
+
+    if not isinstance(payload["sources"], list):
+        return corroboration_result(
+            "invalid",
+            "low",
+            [],
+        )
+
+    # ---------------------------------------------------------------
+    # Parse valid sources and determine freshness.
+    #
+    # We deliberately do NOT use datetime.now().
+    # Everything is relative to request's asOf.
+    # ---------------------------------------------------------------
+
+    fresh_sources = []
+
+    for source in payload["sources"]:
+        if not isinstance(source, dict):
+            continue
+
+        required_source = {
+            "id",
+            "type",
+            "origin",
+            "observedAt",
+            "value",
+            "authoritative",
+        }
+
+        # Invalid sources are ignored entirely.
+        if not required_source.issubset(source.keys()):
+            continue
+
+        if not isinstance(source["id"], str):
+            continue
+
+        if not isinstance(source["origin"], str):
+            continue
+
+        if not isinstance(source["value"], str):
+            continue
+
+        if not isinstance(source["observedAt"], str):
+            continue
+
+        if source["type"] not in VALID_SOURCE_TYPES:
+            continue
+
+        observed_at = parse_timestamp(source["observedAt"])
+
+        if observed_at is None:
+            continue
+
+        # Fresh means:
+        # asOf - observedAt <= stalenessDays
+        age_seconds = (as_of - observed_at).total_seconds()
+
+        # Future observations are not stale, so they remain fresh.
+        # The specification defines freshness only using the
+        # upper-bound age.
+        max_age_seconds = staleness * 86400
+
+        if age_seconds <= max_age_seconds:
+            fresh_sources.append({
+                "id": source["id"],
+                "type": source["type"],
+                "origin": source["origin"],
+                "value": source["value"],
+                "authoritative": source["authoritative"],
+            })
+
+    # ---------------------------------------------------------------
+    # 2. Fresh authoritative contradiction
+    # ---------------------------------------------------------------
+
+    contradicting = [
+        source
+        for source in fresh_sources
+        if (
+            source["authoritative"] is True
+            and source["value"] != claim["value"]
+        )
+    ]
+
+    if contradicting:
+        ids = sorted(
+            source["id"]
+            for source in contradicting
+        )
+
+        return corroboration_result(
+            "contradicted",
+            "low",
+            ids,
+        )
+
+    # ---------------------------------------------------------------
+    # 3. Fresh sources agreeing with claim
+    # ---------------------------------------------------------------
+
+    agreeing = [
+        source
+        for source in fresh_sources
+        if source["value"] == claim["value"]
+    ]
+
+    # Non-authoritative disagreement simply isn't included.
+    # Authoritative disagreement would already have triggered
+    # CONTRADICTED above.
+
+    # One representative per origin:
+    # lexicographically smallest id wins.
+    representatives = {}
+
+    for source in agreeing:
+        origin = source["origin"]
+
+        current = representatives.get(origin)
+
+        if current is None or source["id"] < current["id"]:
+            representatives[origin] = source
+
+    reps = list(representatives.values())
+
+    if len(reps) >= 2:
+        ids = sorted(
+            source["id"]
+            for source in reps
+        )
+
+        types = {
+            source["type"]
+            for source in reps
+        }
+
+        confidence = (
+            "high"
+            if len(types) >= 2
+            else "medium"
+        )
+
+        return corroboration_result(
+            "supported",
+            confidence,
+            ids,
+        )
+
+    # ---------------------------------------------------------------
+    # 4. Everything else
+    # ---------------------------------------------------------------
+
+    return corroboration_result(
+        "unverified",
+        "low",
+        [],
+    )
